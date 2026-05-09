@@ -1,0 +1,55 @@
+/* 
+   Ultimate Gaming Background System 
+   Includes: Animated Mesh Gradient, Hexagon Grid, and Floating Light Streaks
+*/
+
+.bg-system {
+    position: fixed;
+    top: 0; left: 0; width: 100%; height: 100%;
+    z-index: -2;
+    background: #010812;
+    overflow: hidden;
+}
+
+/* Animated Mesh Gradient */
+.mesh-gradient {
+    position: absolute;
+    top: 0; left: 0; width: 100%; height: 100%;
+    background: 
+        radial-gradient(at 0% 0%, rgba(0, 242, 255, 0.15) 0px, transparent 50%),
+        radial-gradient(at 100% 0%, rgba(188, 19, 254, 0.15) 0px, transparent 50%),
+        radial-gradient(at 100% 100%, rgba(255, 71, 87, 0.1) 0px, transparent 50%),
+        radial-gradient(at 0% 100%, rgba(0, 242, 255, 0.1) 0px, transparent 50%);
+    filter: blur(100px);
+    animation: meshMove 20s infinite alternate linear;
+}
+
+@keyframes meshMove {
+    0% { transform: scale(1); }
+    100% { transform: scale(1.2) rotate(5deg); }
+}
+
+/* Hexagon Grid Pattern */
+.hex-grid {
+    position: absolute;
+    top: 0; left: 0; width: 100%; height: 100%;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='49' viewBox='0 0 28 49'%3E%3Cpath fill='%2300f2ff' fill-opacity='0.03' d='M13.99 9.25l13 7.5v15l-13 7.5L1 31.75v-15l12.99-7.5zM3 17.89v12.22l10.99 6.34 11-6.34V17.89l-11-6.34L3 17.89z'/%3E%3C/svg%3E");
+    opacity: 0.4;
+    z-index: -1;
+}
+
+/* Floating Light Streaks */
+.light-streak {
+    position: absolute;
+    width: 2px; height: 150px;
+    background: linear-gradient(to bottom, transparent, var(--neon-cyan), transparent);
+    opacity: 0.2;
+    filter: blur(2px);
+    animation: streakFlow 8s infinite linear;
+}
+
+@keyframes streakFlow {
+    0% { transform: translateY(-200px) rotate(45deg); opacity: 0; }
+    50% { opacity: 0.3; }
+    100% { transform: translateY(1200px) rotate(45deg); opacity: 0; }
+}
