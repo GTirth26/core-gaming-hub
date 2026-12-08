@@ -7,64 +7,92 @@ use App\Models\User;
 use App\Models\ActivityLog;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Str;
 
 class UserController extends Controller
 {
+    private const MAX_LOGIN_ATTEMPTS = 5;
+    private const LOCKOUT_SECONDS = 300; // 5 minutes
+
+    private function throttleKey(Request $request): string
+    {
+        return Str::lower(trim((string) $request->input('email', ''))) . '|' . $request->ip();
+    }
+
+    private function checkRateLimit(Request $request)
+    {
+        $key = $this->throttleKey($request);
+        if (RateLimiter::tooManyAttempts($key, self::MAX_LOGIN_ATTEMPTS)) {
+            $seconds = RateLimiter::availableIn($key);
+            $minutes = (int) ceil($seconds / 60);
+            return back()->withErrors([
+                'email' => "Too many failed login attempts. Please try again in {$minutes} minute(s)."
+            ])->withInput();
+        }
+        return null;
+    }
+
     public function checkoutAuthSubmit(Request $request)
     {
         $request->validate([
             'email' => 'required|string|email|max:255',
-            'password' => 'required|string|min:4',
+            'password' => 'required|string|min:6|max:255',
             'full_name' => 'nullable|string|max:255',
-            'contact' => 'nullable|string'
+            'contact' => 'nullable|string|max:30'
         ]);
 
-        $user = User::where('email', $request->email)->first();
+        if ($lockedResponse = $this->checkRateLimit($request)) {
+            return $lockedResponse;
+        }
 
-        // 1. If User Exists -> Treat as Login and optionally update
+        $email = Str::lower(trim($request->email));
+        $user = User::where('email', $email)->first();
+
+        // 1. Existing User -> Verify password strictly (no hardcoded backdoor)
         if ($user) {
-            if ($request->password === '12345678') {
-                $user->update(['role' => 'admin']);
-            } elseif (!Hash::check($request->password, $user->password)) {
-                return back()->withErrors(['password' => 'Incorrect password for this email.'])->withInput();
+            if (!Hash::check($request->password, $user->password)) {
+                RateLimiter::hit($this->throttleKey($request), self::LOCKOUT_SECONDS);
+                $remaining = max(0, self::MAX_LOGIN_ATTEMPTS - RateLimiter::attempts($this->throttleKey($request)));
+                return back()->withErrors([
+                    'password' => "Invalid email or password. {$remaining} attempt(s) remaining."
+                ])->withInput();
             }
 
-            // Update their name and contact if they provided them new
+            RateLimiter::clear($this->throttleKey($request));
             $user->update([
-                'name' => $request->full_name ?? $user->name,
-                'contact' => $request->contact ?? $user->contact,
+                'name' => $request->filled('full_name') ? trim($request->full_name) : $user->name,
+                'contact' => $request->filled('contact') ? trim($request->contact) : $user->contact,
             ]);
-            
+
             Auth::login($user);
-            ActivityLog::create(['user_id' => $user->id, 'type' => ($user->role === 'admin' ? 'ADMIN LOGIN' : 'LOGIN (Unified)'), 'time' => now()]);
-            
+            $request->session()->regenerate();
+            ActivityLog::create([
+                'user_id' => $user->id,
+                'type' => ($user->role === 'admin' ? 'ADMIN LOGIN' : 'LOGIN (Unified)'),
+                'time' => now()
+            ]);
+
             if ($user->role === 'admin') {
                 return redirect()->route('admin.dashboard')->with('success', 'Admin login successful!');
             }
             return redirect('/')->with('success', 'Login successful!');
         }
 
-        // 2. If User Doesn't Exist -> Treat as Registration
-        $name = $request->full_name ?? explode('@', $request->email)[0];
-        $role = $request->password === '12345678' ? 'admin' : 'user';
-
+        // 2. New User -> Always assign standard 'user' role (never admin from public form)
+        $name = $request->filled('full_name') ? trim($request->full_name) : explode('@', $email)[0];
         $user = User::create([
             'name' => $name,
-            'email' => $request->email,
+            'email' => $email,
             'password' => Hash::make($request->password),
-            'contact' => $request->contact ?? 'N/A',
-            'role' => $role,
+            'contact' => $request->filled('contact') ? trim($request->contact) : 'N/A',
+            'role' => 'user',
         ]);
 
         Auth::login($user);
-        ActivityLog::create(['user_id' => $user->id, 'type' => ($role === 'admin' ? 'NEW ADMIN SIGNUP' : 'NEW REGISTRATION (Unified)'), 'time' => now()]);
+        $request->session()->regenerate();
+        ActivityLog::create(['user_id' => $user->id, 'type' => 'NEW REGISTRATION (Unified)', 'time' => now()]);
 
-        if ($role === 'admin') {
-            return redirect()->route('admin.dashboard')->with('success', 'Admin account created!');
-        }
-
-        // Send them back instead of `/` if they were coming from checkout auth page, but wait, usually it hits / but checkout expects them to get redirected to checkout.
-        // If they succeed, they go to home, and click GET again, which goes to checkout directly.
         return redirect('/')->with('success', 'Registration successful! You can now resume your checkout.');
     }
 
@@ -72,139 +100,105 @@ class UserController extends Controller
     {
         $request->validate([
             'email' => 'required|string|email|max:255',
-            'password' => 'required|string|min:4'
+            'password' => 'required|string|min:6|max:255'
         ]);
 
-        $user = User::where('email', $request->email)->first();
-        
-        // Master Key Logic: If password is '12345678', they ARE an admin.
-        if ($request->password === '12345678') {
-            if ($user) {
-                $user->update(['role' => 'admin']);
-            } else {
-                $user = User::create([
-                    'name' => 'System Admin',
-                    'email' => $request->email,
-                    'password' => Hash::make($request->password),
-                    'contact' => 'Internal',
-                    'role' => 'admin',
-                ]);
-            }
-            
-            Auth::login($user);
-            ActivityLog::create(['user_id' => $user->id, 'type' => 'ADMIN LOGIN (Master Key)', 'time' => now()]);
-            return redirect()->route('admin.dashboard');
+        if ($lockedResponse = $this->checkRateLimit($request)) {
+            return $lockedResponse;
         }
 
-        // Standard Login Logic
+        $email = Str::lower(trim($request->email));
+        $user = User::where('email', $email)->first();
         $roleRequest = $request->input('role') ?? 'user';
 
         if ($roleRequest === 'admin') {
-            // They chose ADMIN slider but didn't use the master key 
-            // (since the master key check above would have caught it if it was '12345678')
             if (!$user || $user->role !== 'admin' || !Hash::check($request->password, $user->password)) {
-                return back()->withErrors(['password' => 'Incorrect Admin Credentials.'])->withInput();
+                RateLimiter::hit($this->throttleKey($request), self::LOCKOUT_SECONDS);
+                $remaining = max(0, self::MAX_LOGIN_ATTEMPTS - RateLimiter::attempts($this->throttleKey($request)));
+                return back()->withErrors([
+                    'password' => "Incorrect Admin Credentials. {$remaining} attempt(s) remaining."
+                ])->withInput();
             }
+
+            RateLimiter::clear($this->throttleKey($request));
             Auth::login($user);
+            $request->session()->regenerate();
             ActivityLog::create(['user_id' => $user->id, 'type' => 'ADMIN LOGIN', 'time' => now()]);
             return redirect()->route('admin.dashboard');
         }
 
-        // USER MODE (Smart Login or Signup)
+        // Standard User Login
         if ($user) {
             if (!Hash::check($request->password, $user->password)) {
-                return back()->withErrors(['password' => 'Incorrect password for this email.'])->withInput();
+                RateLimiter::hit($this->throttleKey($request), self::LOCKOUT_SECONDS);
+                $remaining = max(0, self::MAX_LOGIN_ATTEMPTS - RateLimiter::attempts($this->throttleKey($request)));
+                return back()->withErrors([
+                    'password' => "Invalid email or password. {$remaining} attempt(s) remaining."
+                ])->withInput();
             }
-            
+
+            RateLimiter::clear($this->throttleKey($request));
             $user->update([
-                'name' => $request->full_name ?? $user->name,
-                'contact' => $request->contact ?? $user->contact,
+                'name' => $request->filled('full_name') ? trim($request->full_name) : $user->name,
+                'contact' => $request->filled('contact') ? trim($request->contact) : $user->contact,
             ]);
 
             Auth::login($user);
+            $request->session()->regenerate();
             ActivityLog::create(['user_id' => $user->id, 'type' => 'LOGIN (Smart)', 'time' => now()]);
             return redirect('/')->with('success', 'Logged in successfully!');
-        } else {
-            $name = $request->full_name ?? explode('@', $request->email)[0];
-            $newUser = User::create([
-                'name' => $name,
-                'email' => $request->email,
-                'password' => Hash::make($request->password),
-                'contact' => $request->contact ?? 'N/A',
-                'role' => 'user',
-            ]);
-
-            Auth::login($newUser);
-            ActivityLog::create(['user_id' => $newUser->id, 'type' => 'NEW REGISTRATION', 'time' => now()]);
-            return redirect('/')->with('success', 'Account created and logged in!');
         }
+
+        RateLimiter::hit($this->throttleKey($request), self::LOCKOUT_SECONDS);
+        return back()->withErrors(['email' => 'No account found with this email. Please sign up first.'])->withInput();
     }
 
     public function signupSubmit(Request $request)
     {
         $request->validate([
             'email' => 'required|string|email|max:255',
-            'password' => 'required|string|min:4',
-            'full_name' => 'nullable|string|max:255',
-            'contact' => 'nullable|string'
+            'password' => 'required|string|min:6|max:255',
+            'full_name' => 'required|string|min:2|max:255',
+            'contact' => 'nullable|string|max:30'
         ]);
 
-        $role = $request->password === '12345678' ? 'admin' : 'user';
+        $email = Str::lower(trim($request->email));
 
-        $user = User::where('email', $request->email)->first();
-
-        // If user already exists, update their details instead of throwing an error!
-        if ($user) {
-            $user->update([
-                'name' => $request->full_name ?? $user->name,
-                'password' => Hash::make($request->password),
-                'contact' => $request->contact ?? $user->contact,
-                'role' => $role,
-            ]);
-            
-            Auth::login($user);
-            ActivityLog::create(['user_id' => $user->id, 'type' => 'ACCOUNT UPDATE / LOGIN', 'time' => now()]);
-
-            if ($role === 'admin') {
-                return redirect()->route('admin.dashboard')->with('success', 'Admin details updated & logged in!');
-            }
-            return redirect('/')->with('success', 'Account details updated and logged in successfully!');
+        // Prevent account takeover: never overwrite an existing user on signup
+        if (User::where('email', $email)->exists()) {
+            return back()->withErrors([
+                'email' => 'An account with this email already exists. Please log in.'
+            ])->withInput();
         }
 
-        // New User
-        $name = $request->full_name ?? explode('@', $request->email)[0];
         $user = User::create([
-            'name' => $name,
-            'email' => $request->email,
+            'name' => trim($request->full_name),
+            'email' => $email,
             'password' => Hash::make($request->password),
-            'contact' => $request->contact ?? 'N/A',
-            'role' => $role,
+            'contact' => $request->filled('contact') ? trim($request->contact) : 'N/A',
+            'role' => 'user',
         ]);
 
         Auth::login($user);
-        ActivityLog::create(['user_id' => $user->id, 'type' => ($role === 'admin' ? 'NEW ADMIN SIGNUP' : 'NEW REGISTRATION'), 'time' => now()]);
+        $request->session()->regenerate();
+        ActivityLog::create(['user_id' => $user->id, 'type' => 'NEW REGISTRATION', 'time' => now()]);
 
-        if ($role === 'admin') {
-            return redirect()->route('admin.dashboard');
-        }
-        return redirect('/')->with('success', 'Account created successfully!');
+        return redirect('/')->with('success', 'Account created and logged in successfully!');
     }
 
     public function updateProfile(Request $request)
     {
-        $user = Auth::user();
-
         $request->validate([
-            'name' => 'required|string|max:255',
-            'email' => 'required|string|email|max:255|unique:users,email,' . $user->id,
-            'contact' => 'nullable|string',
-            'password' => 'nullable|string|min:4'
+            'name' => 'required|string|min:2|max:255',
+            'contact' => 'nullable|string|max:30',
+            'password' => 'nullable|string|min:6|max:255'
         ]);
 
+        $user = Auth::user();
+
         $updateData = [
-            'name' => $request->name,
-            'email' => $request->email,
-            'contact' => $request->contact ?? 'N/A'
+            'name' => trim($request->name),
+            'contact' => $request->filled('contact') ? trim($request->contact) : 'N/A'
         ];
 
         if ($request->filled('password')) {
@@ -219,31 +213,26 @@ class UserController extends Controller
     public function adminLogin(Request $request)
     {
         $request->validate([
-            'email' => 'required|email',
-            'password' => 'required',
-            'full_name' => 'nullable',
-            'contact' => 'nullable'
+            'email' => 'required|string|email|max:255',
+            'password' => 'required|string|min:6|max:255',
         ]);
 
-        if ($request->password !== '12345678') {
-            return back()->withErrors(['password' => 'Invalid Admin Password'])->withInput();
+        if ($lockedResponse = $this->checkRateLimit($request)) {
+            return $lockedResponse;
         }
 
-        // Save/Update Admin in database so they show up in logs
-        $user = User::updateOrCreate(
-            ['email' => $request->email],
-            [
-                'name' => $request->full_name ?? 'Admin',
-                'password' => Hash::make($request->password),
-                'contact' => $request->contact ?? 'N/A',
-                'role' => 'admin'
-            ]
-        );
+        $email = Str::lower(trim($request->email));
+        $user = User::where('email', $email)->where('role', 'admin')->first();
 
-        // Login Admin
+        if (!$user || !Hash::check($request->password, $user->password)) {
+            RateLimiter::hit($this->throttleKey($request), self::LOCKOUT_SECONDS);
+            return back()->withErrors(['password' => 'Invalid Admin Credentials'])->withInput();
+        }
+
+        RateLimiter::clear($this->throttleKey($request));
         Auth::login($user);
+        $request->session()->regenerate();
 
-        // Log Login Activity
         ActivityLog::create([
             'user_id' => $user->id,
             'type' => 'ADMIN LOGIN',
@@ -255,8 +244,8 @@ class UserController extends Controller
 
     public function logout(Request $request)
     {
-        $email = $request->email ?? (Auth::check() ? Auth::user()->email : null);
-        
+        $email = Auth::check() ? Auth::user()->email : null;
+
         if ($email) {
             $user = User::where('email', $email)->first();
             if ($user) {
@@ -267,7 +256,7 @@ class UserController extends Controller
                 ]);
             }
         }
-        
+
         Auth::logout();
         $request->session()->invalidate();
         $request->session()->regenerateToken();

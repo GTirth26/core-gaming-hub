@@ -110,6 +110,9 @@ Route::get('/admin', function () {
 });
 
 Route::get('/admin/dashboard', function () {
+    if (!auth()->check() || auth()->user()->role !== 'admin') {
+        abort(403, 'Unauthorized admin access.');
+    }
     // Fetch detailed activity logs
     $logins = \App\Models\ActivityLog::with('user')->latest()->get()->map(function($log) {
         return [
@@ -126,4 +129,5 @@ Route::get('/admin/dashboard', function () {
     $contacts = User::orderBy('id', 'asc')->get();
 
     return view('admin.dashboard', compact('logins', 'purchases', 'contacts'));
-})->name('admin.dashboard');
+})->middleware('auth')->name('admin.dashboard');
+
